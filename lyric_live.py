@@ -13,6 +13,49 @@ _PUSHED = {"text": None}
 _LAST_BGR = {"buf": None}
 _ENABLED = {"on": True}                          # 运行时开关（API 可切）
 
+# LYRIC_OFFSET_PATCH: 按歌曲的歌词偏移（秒）。负值=歌词延后，正值=歌词提前。
+# 解决「有的歌准、有的歌提前」：不同 LRC 源/音频起始静音不同，统一偏移会害了准的歌。
+_OFFSET_FILE = os.path.expanduser("~/.cs80_panel/lyric_offset.json")
+_OFFSETS = {}   # 规范化歌名 -> 秒(float)
+
+
+def _norm_key(title):
+    import re as _re
+    return _re.sub(r"[\s\-_()（）]+", "", str(title or "")).lower()
+
+
+def _load_offsets():
+    global _OFFSETS
+    try:
+        import json as _json
+        _OFFSETS = _json.load(open(_OFFSET_FILE, encoding="utf-8")) or {}
+    except Exception:
+        _OFFSETS = {}
+
+
+_load_offsets()
+
+
+def set_offset(title, sec):
+    """设置某首歌的歌词偏移（秒），并持久化；若为当前曲则立即生效。"""
+    import json as _json
+    key = _norm_key(title)
+    _OFFSETS[key] = float(sec)
+    try:
+        os.makedirs(os.path.dirname(_OFFSET_FILE), exist_ok=True)
+        _json.dump(_OFFSETS, open(_OFFSET_FILE, "w", encoding="utf-8"),
+                   ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+    # 当前曲立即生效：同步更新 STATE，并强制重推当前句
+    if STATE and _norm_key(STATE.get("title")) == key:
+        STATE["offset"] = float(sec)
+        _PUSHED["text"] = None
+
+
+def get_offset(title):
+    return float(_OFFSETS.get(_norm_key(title), 0.0))
+
 
 def set_enabled(on):
     """运行时开关歌词。关闭时后台线程不推 patch、不烧进照片帧。"""
@@ -33,6 +76,7 @@ def status():
             "title": STATE.get("title"),
             "artist": STATE.get("artist"),
             "lines": len(STATE.get("lines") or []),
+            "offset": STATE.get("offset", 0.0),   # LYRIC_OFFSET_PATCH
             "current": _PUSHED.get("text") or ""}
 
 
@@ -69,6 +113,7 @@ def load_for(path):
     })
     _PUSHED["text"] = None
     _PROGRESS["sec"] = 0.0
+    STATE["offset"] = get_offset(title)   # LYRIC_OFFSET_PATCH
     return bool(data)
 
 
@@ -88,10 +133,14 @@ def rematch():
     return ok
 
 
-def tick(sec, playing=True):
-    """PCM worker 每块调用：只更新进度数字，不做任何渲染（极快）。"""
+def tick(sec, playing=True, saver_on=True):
+    """PCM worker 每块调用：只更新进度数字，不做任何渲染（极快）。
+    LYRIC_SAVER_GATE_PATCH: saver_on = 相册是否在播。歌词只在相册播放时显示，
+    相册停了就别再往设备推歌词 patch（否则画到时钟主页、和指针抢区域造成拖影）。
+    """
     _PROGRESS["sec"] = sec
     _PROGRESS["playing"] = playing
+    _PROGRESS["saver_on"] = bool(saver_on)
 
 
 def repaint(new_bgr=None):
@@ -114,7 +163,9 @@ def burn_into_frame(frame):
     lines = STATE.get("lines") or []
     if not frame or not lines or not _PROGRESS.get("playing"):
         return frame
-    txt = lyrics.line_at(lines, _PROGRESS["sec"])
+    if not _PROGRESS.get("saver_on", True):   # LYRIC_SAVER_GATE_PATCH
+        return frame
+    txt = lyrics.line_at(lines, _PROGRESS["sec"] + STATE.get("offset", 0.0))  # LYRIC_OFFSET_PATCH
     if not txt:
         return frame
     stride = 800 * 2
@@ -134,10 +185,16 @@ def _pump():
         buf = _LAST_PHOTO["buf"]   # 纯照片底，不含歌词，避免重影
         if not _PROGRESS.get("playing") or not _DEVICE or not buf:
             continue
+        # LYRIC_SAVER_GATE_PATCH: 相册没播就别推歌词；句子缓存清掉，
+        # 等相册重新播放时 _LAST_PHOTO 会换成照片帧、这里自然重新推。
+        if not _PROGRESS.get("saver_on", True):
+            if _PUSHED.get("text"):
+                _PUSHED["text"] = None
+            continue
         lines = STATE.get("lines") or []
         if not lines:
             continue
-        txt = lyrics.line_at(lines, _PROGRESS["sec"])
+        txt = lyrics.line_at(lines, _PROGRESS["sec"] + STATE.get("offset", 0.0))  # LYRIC_OFFSET_PATCH
         if not txt or txt == _PUSHED["text"]:
             continue
         band = buf[OVL.BAND_Y * stride:(OVL.BAND_Y + OVL.BAND_H) * stride]
