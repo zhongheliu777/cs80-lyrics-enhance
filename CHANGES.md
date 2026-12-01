@@ -96,6 +96,24 @@ POST /api/lyric {"enabled":false} → 关闭歌词并擦除屏上残留
 - 固件 pclk200（面板闪烁修复，已验证生效）
 - 亮度 100（避免软件 PWM 微闪）
 
+## 十一、关屏时降低 CPU / 内存占用（web/main.js + core.js）
+
+- **现象**：关屏后屏幕灭了，但 CPU 忽高忽低、内存持续上涨，后台仍有网络流量
+- **根因**：关屏只挡住了"推帧",没挡住渲染和数据拉取。`tick()` 每 400 ms 仍 `renderAll()` 重画整块画布，`startDataLoop()` 按 TTL 继续拉资讯/天气/行情
+- **修复**：
+  - `main.js` 的 tick 开头加 `if (sleepPaused) return;`（sleepPaused 在待机或相册轮播时为 true），跳过渲染与推帧；心跳与状态轮询保留，看门狗仍可判断浏览器存活
+  - `core.js` 的 dataLoop tick 开头判断 `state.device.power.asleep || state.device.saverPlaying` 则 return，恢复后时间戳保留、下一轮立即补拉
+- 部署见 `INTEGRATION.md` 第 13 节
+
+## 十二、网络掉线自动恢复（net-watchdog.sh）
+
+- **现象**：盒子放一晚后网络掉线，路由器找不到，但相册仍在换图（host.py 本机 USB 推帧不走网络，盒子其实活着），拔插网线无效、必须重启
+- **判断**：拔插网线 = 链路 down/up + 重新 DHCP，这都没用说明不是 DHCP/链路问题；怀疑内存泄漏拖垮网络子系统，重启清空内存才恢复
+- **脚本**：`net-watchdog.sh`，每 2 分钟 ping 网关，通则零开销退出；连续 2 次不通则先记录现场（可用内存/Shmem/网卡/load）到日志，轻量试一次网络服务重启，仍不通则 reboot
+- **默认不自动重启**（`ENABLE_REBOOT=0`），先记录日志确认根因，确认后再开
+- **安装**：`cp net-watchdog.sh /usr/local/bin/ && chmod +x`，cron 加 `*/2 * * * * root /usr/local/bin/net-watchdog.sh >> /var/log/net-watchdog.log 2>&1`
+- 网关/网卡自动从路由表探测，开机 180 秒宽限避免误判
+
 ## 附：验证状态
 - 歌词：65/65 首有歌词、0 错配、逐句滚动、不卡声音、无残影 ✅
 - 开关：API + UI 双通道，状态持久化 ✅
@@ -107,3 +125,5 @@ POST /api/lyric {"enabled":false} → 关闭歌词并擦除屏上残留
 - 歌词质量：多源择优 + 元信息过滤，残句/制作名单不再被误选 ✅
 - 手机连播：点单曲顺序播完整个目录 ✅
 - 歌词重匹配：rematch API 清缓存重抓 ✅
+- 关屏省电：关屏期间停止渲染/拉数据，CPU 平稳内存不涨 ✅
+- 网络看门狗：每 2 分钟检查，掉线记录现场/兜底重启（默认只记录）✅
