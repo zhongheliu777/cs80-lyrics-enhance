@@ -339,6 +339,49 @@ systemctl restart cron
 
 **建议配合**：在路由器后台把盒子 MAC 绑定静态 IP，从根上消除 DHCP 续租问题。
 
+## 15. 歌词模块 v2 集成（严格匹配 + saver 门控）
+
+本仓库的 `lyrics.py` / `lyric_live.py` 已更新，直接覆盖盒子 panel 目录同名文件即可。对应的 host.py / web 改动：
+
+**host.py — 歌词进度带 saver 状态**（PCM worker 推块循环内）：
+
+```python
+_LYRIC_LIVE.tick(now - t0, True, bool(SAVER and SAVER.playing))
+```
+
+这样歌词模块知道相册是否在播；相册停了就不再推歌词 patch，避免歌词画到时钟主页、和指针抢区域造成拖影。
+
+**host.py — PCM 块大小可配**（可选，缓解换图卡顿）：
+
+```python
+PCM_CHUNK = int(os.environ.get("CS80_PCM_CHUNK") or 0) or max(2048, min(16384, (PCM_BYTES_PER_SEC // 6) & ~1))
+```
+
+在 systemd drop-in 里加 `Environment=CS80_PCM_CHUNK=16384`（默认 5332，上限 16384）。实测 16384 后换图偶发卡顿明显减少；代价是停止延迟最多增加约 0.5 秒。需同时重启 host 和 kiosk。
+
+**web/main.js — 预览渲染与推帧分离**（相册时 App 预览要动，但不推设备）：
+
+```js
+let _ASLEEP = false;                      // paintDevice 里同步 _ASLEEP = asleep
+let _pendingExitFull = false;
+// tick 内：
+if (_ASLEEP) return;                       // 真关屏：全停
+renderAll();                               // 相册：canvas 继续更新（App 预览）
+if (sleepPaused) return;                   // 相册：不推设备
+if (_pendingExitFull) { _pendingExitFull = false; pusher.markFull(); lastFullPush = Date.now(); }
+// 相册退出分支：设 _pendingExitFull = true（不要直接 markFull——那时 tiles 还是旧的）
+```
+
+**web/main.js — 播歌时基准自愈**（避免拖影不愈）：
+
+```js
+const healGap = _PCM_BUSY ? 90000 : 30000;
+if (!saver.active && Date.now() - lastFullPush > healGap) {
+  pusher.markFull();   // markFull 带 force=1，host 对 force 整帧放行
+  lastFullPush = Date.now();
+}
+```
+
 ## 常见问题
 
 **歌词不显示？** 必须在相册轮播播放时才有歌词（歌词画在照片帧上）。只放音乐不开相册没有歌词画布。
