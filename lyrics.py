@@ -27,15 +27,34 @@ def norm(s):
     return re.sub(r"[\s\(\)（）\[\]【】\-_'’·、,，]+", "", str(s or "")).lower()
 
 
+# STRICT_MATCH_PATCH: 现场版/改编版特征（这些 LRC 时间轴和录音室 MP3 对不上）
+_LIVE_RE = re.compile(r"(live|现场|演唱会|concert|乐队|乐团|band|伴奏|inst\b|"
+                      r"翻唱|cover|dj|remix|改编|串烧|纯音乐)", re.I)
+
+
+def _strip_variant(name):
+    """去掉歌名尾部的版本后缀：(现场版)/(DJ版)/-Live 等。"""
+    x = re.sub(r"[\(（\[【][^\)）\]】]*[\)）\]】]\s*$", "", str(name or ""))
+    x = re.sub(r"\s*[-－—]\s*(live|remix|dj|伴奏|现场).*$", "", x, flags=re.I)
+    return x.strip()
+
+
 def name_match(title, artist, song, singer):
-    """严格匹配：歌名一致(含/被含)，且歌手一致(若有)。"""
-    t, s = norm(title), norm(song)
-    if not (t in s or s in t):
+    """STRICT_MATCH_PATCH 严格匹配：规范化后歌名完全相等，歌手完全相等。
+    排除现场版/改编版候选——它们 LRC 时间轴和录音室 MP3 差很远，匹配上了反而害人。
+    """
+    t, sn = norm(_strip_variant(title)), norm(_strip_variant(song))
+    if not t or t != sn:
+        return False
+    # 现场版特征直接排除（歌名或歌手任一命中）
+    if _LIVE_RE.search(str(song or "")) or _LIVE_RE.search(str(singer or "")):
         return False
     a, g = norm(artist), norm(singer)
     if not a:
         return True
-    return a in g or g in a
+    # 多歌手用 / & 、 分隔，逐个比对，全部规范化后完全相等
+    parts = [norm(x) for x in re.split(r"[/&、,，]", g) if norm(x)]
+    return a in parts
 
 
 def parse_lrc(lrc):
@@ -54,8 +73,12 @@ def parse_lrc(lrc):
         if re.match(
             r"^(作词|作曲|编曲|演唱|制作|监制|策划|吉他|贝斯|鼓|二胡|和声|"
             r"录音|混音|母带|录音室|混音室|后期|OP\s*[:：]|SP\s*[:：]|"
+            r"小号|萨克斯|吉他|贝斯|鼓|键盘|钢琴|小提琴|大提琴|弦乐|合成器|"
+            r"制作人|出品|发行|版权|企划|宣传|统筹|和声编写|"
             r"词\s*[:：]|曲\s*[:：]|lyrics|music|by\s*[:：]|"
             r"[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s*[:：]|"
+            # STAFF_FILTER_PATCH
+            r".*(萨克斯|小号|吉他|贝斯|键盘|鼓|弦乐|钢琴|小提琴|大提琴|合成器)\s*[:：]|"
             r"\w+\s*[:：]\s*$|[A-Z]{2,}\s*[:：])",
             text, re.I):
             continue
@@ -95,9 +118,10 @@ def fetch_netease(title, artist):
         ly = json.loads(_http(
             "https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1" % sid))
         lrc = ((ly.get("lrc") or {}).get("lyric") or "").strip()
+        live_lrc = is_live_lrc(lrc)   # QUALITY_LIVE_PATCH
         lines = parse_lrc(lrc)
         if lines:
-            return {"source": "netease", "id": sid, "lines": lines,
+            return {"source": "netease", "live_lrc": live_lrc, "id": sid, "lines": lines,
                     "song": s.get("name", ""), "singer": singer}
     return None
 
@@ -137,9 +161,10 @@ def fetch_kugou(title, artist):
                     lrc = base64.b64decode(content).decode("utf-8", "ignore")
                 except Exception:
                     lrc = content
+                live_lrc = is_live_lrc(lrc)   # QUALITY_LIVE_PATCH
                 lines = parse_lrc(lrc)
                 if lines:
-                    return {"source": "kugou", "id": cd["id"], "lines": lines,
+                    return {"source": "kugou", "live_lrc": live_lrc, "id": cd["id"], "lines": lines,
                             "song": cd.get("song", ""), "singer": cd.get("singer", "")}
         except Exception:
             continue
@@ -174,9 +199,10 @@ def fetch_qq(title, artist):
                 lrc = base64.b64decode(content).decode("utf-8", "ignore")
             except Exception:
                 lrc = content
+            live_lrc = is_live_lrc(lrc)   # QUALITY_LIVE_PATCH
             lines = parse_lrc(lrc)
             if lines:
-                return {"source": "qq", "id": mid, "lines": lines,
+                return {"source": "qq", "live_lrc": live_lrc, "id": mid, "lines": lines,
                         "song": str(s.get("songname") or ""), "singer": singer}
         except Exception:
             continue
@@ -187,6 +213,15 @@ def _cache_path(title, artist):
     key = norm(title) + "_" + norm(artist)
     key = re.sub(r"[^\w\u4e00-\u9fff]+", "_", key)[:80]
     return os.path.join(CACHE_DIR, key + ".json")
+
+
+# QUALITY_LIVE_PATCH: 平台偶尔把现场版 LRC 挂到录音室歌曲（同名串档），
+# 时间轴与原版 MP3 差很远。检测原始 LRC 的乐队/现场特征，交 quality() 扣分。
+def is_live_lrc(lrc):
+    if not lrc:
+        return False
+    return bool(re.search(r"[@＠][\w\u4e00-\u9fff]*band|zband|乐队总监|音乐总监|现场录音|"
+                          r"\blive\b|演唱会|观众掌声", str(lrc), re.I))
 
 
 def quality(data):
@@ -202,6 +237,8 @@ def quality(data):
     avg_gap = span / (n - 1)
     # 句数权重为主；平均间隔 >15s 视为稀疏，大幅扣分
     score = min(n, 60) - (avg_gap - 12) * 1.5 if avg_gap > 12 else min(n, 60)
+    if data.get("live_lrc"):   # QUALITY_LIVE_PATCH: 现场版与原版 MP3 时间轴对不上，重罚
+        score -= 100
     return score
 
 
