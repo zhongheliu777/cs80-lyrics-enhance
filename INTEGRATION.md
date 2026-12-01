@@ -299,6 +299,46 @@ if str(body.get("action") or "") == "rematch":
 
 调用：`curl -X POST http://127.0.0.1:8787/api/lyric -H 'Content-Type: application/json' -d '{"action":"rematch"}'`
 
+## 13. 关屏时降低 CPU / 内存占用
+
+关屏只挡推帧、不挡渲染，后台仍在重画画布和拉资讯，造成 CPU 波动、内存上涨。两处改动：
+
+**`web/main.js`** — tick 开头加：
+
+```js
+if (sleepPaused) return;   // 关屏/相册期间不渲染不推帧；心跳与状态轮询保留
+```
+
+**`web/core.js`** — `startDataLoop` 的 tick 开头加：
+
+```js
+const dev = state.device || {};
+if ((dev.power && dev.power.asleep) || dev.saverPlaying) return;   // 关屏/相册不拉外网数据
+```
+
+改完重启 kiosk：`systemctl restart cs80-kiosk`。恢复后数据会在下一轮立即补拉，不会落后。
+
+## 14. 网络看门狗（net-watchdog.sh）
+
+盒子长时间运行后可能掉线（路由器找不到，但相册仍在换图说明盒子活着）。拔插网线无效时，本脚本按"内存耗尽拖垮网络"的假设做兜底。
+
+**安装**：
+
+```bash
+cp net-watchdog.sh /usr/local/bin/net-watchdog.sh
+chmod +x /usr/local/bin/net-watchdog.sh
+echo '*/2 * * * * root /usr/local/bin/net-watchdog.sh >> /var/log/net-watchdog.log 2>&1' >> /etc/crontab
+systemctl restart cron
+```
+
+注意 Debian 系用 `/etc/crontab`（条目需带 `root` 用户名），OpenWrt 才是 `/etc/crontabs/root`。
+
+**行为**：每 2 分钟 ping 网关；通则退出；连续 2 次不通则记录现场（MemAvailable / Shmem / 网卡 / load）到 `/var/log/net-watchdog.log`，试一次网络服务重启，仍不通则 reboot。网关和网卡自动从路由表探测，开机 180 秒宽限避免误判。
+
+**默认只记录不重启**（脚本内 `ENABLE_REBOOT=${ENABLE_REBOOT:-0}`）。先让掉线事件记下现场，确认是内存问题后再改成 `1` 开启自动重启。
+
+**建议配合**：在路由器后台把盒子 MAC 绑定静态 IP，从根上消除 DHCP 续租问题。
+
 ## 常见问题
 
 **歌词不显示？** 必须在相册轮播播放时才有歌词（歌词画在照片帧上）。只放音乐不开相册没有歌词画布。
