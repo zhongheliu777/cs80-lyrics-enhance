@@ -39,7 +39,8 @@
 | `lyrics.py` | 多源歌词聚合与 LRC 解析，独立可测 |
 | `lyric_overlay.py` | 歌词文字 → tile patch 渲染（透明底） |
 | `lyric_live.py` | 后台线程控制器，按播放进度逐句推送 |
-| `INTEGRATION.md` | host.py / web UI 的集成说明（代码片段） |
+| `net-watchdog.sh` | 网络掉线看门狗（可选，盒子长时间运行用） |
+| `INTEGRATION.md` | host.py / web UI 的集成说明（代码片段，含关屏省电与看门狗） |
 | `CHANGES.md` | 完整改动记录与踩坑说明 |
 
 
