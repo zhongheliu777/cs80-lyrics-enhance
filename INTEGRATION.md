@@ -382,6 +382,165 @@ if (!saver.active && Date.now() - lastFullPush > healGap) {
 }
 ```
 
+## 16. 选照片显示（host.py + web）
+
+配置文件 `~/.cs80_panel/photosel.json`（独立文件，不动 `config.json` / `screensaver.json` / `photos.txt`）：
+
+```json
+{"mode": "all", "names": []}
+```
+
+host.py 增加：
+
+```python
+PHOTO_SEL_CFG = os.path.join(CONF_DIR, "photosel.json")
+
+def load_photo_sel():
+    try:
+        with open(PHOTO_SEL_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict): cfg = {}
+    except Exception:
+        cfg = {}
+    mode = str(cfg.get("mode") or "all")
+    return {"mode": mode if mode in ("all", "pick") else "all",
+            "names": [str(n) for n in (cfg.get("names") or []) if str(n).strip()]}
+
+def save_photo_sel(cfg):
+    os.makedirs(CONF_DIR, exist_ok=True)
+    tmp = PHOTO_SEL_CFG + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"mode": cfg.get("mode", "all"), "names": cfg.get("names", [])},
+                  f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PHOTO_SEL_CFG)
+
+def selected_photo_files():
+    all_files = photo_files()
+    sel = load_photo_sel()
+    if sel["mode"] != "pick" or not sel["names"]:
+        return all_files
+    by_name = {os.path.basename(p): p for p in all_files}
+    picked = [by_name[n] for n in sel["names"] if n in by_name]
+    return picked or all_files
+
+def start_photo_saver(hold=None):
+    if not SAVER: return False
+    h = int(hold or load_config().get("saverInterval") or 30)
+    sel = load_photo_sel()
+    freeze = sel["mode"] == "pick" and len(sel["names"]) == 1
+    return SAVER.start_photos(hold=h, freeze=freeze)
+```
+
+`Saver.start_photos(..., freeze=False)` 内把 `files = photo_files()` 换成 `selected_photo_files()`，
+并传给 pump：`args=(files, hold, tok, freeze)`。
+`_slideshow_pump(self, files, hold, tok, freeze=False)` 里推帧条件改为：
+
+```python
+if (not painted or not freeze) and self._push_due(painted):
+```
+
+预取那行加 `not freeze and`。这样 1 张时只推首帧，多张按间隔轮换。
+
+新增接口：
+
+```python
+# GET /api/photosel  → {"ok":True,"mode":...,"names":[...],"photos":[文件名...]}
+# POST /api/photosel：
+#   {"action":"all"}                        全部循环
+#   {"action":"pick","names":[...]}         只循环选中项
+#   {"action":"freeze","name":"xxx.jpg"}    单张定屏
+#   都可选 "apply":true —— 正在播相册时立即按新配置重启
+```
+
+把所有「开相册」入口（定时唤醒、网页幻灯片、App 相册按钮）统一改成调用 `start_photo_saver()`。
+Web 侧栏加「选照片显示」按钮与缩略图多选弹窗（见 `cs80-remote` 1.8.1）。
+
+## 17. 定时关屏与唤醒相框修复
+
+```python
+SCHEDULE_STATE = {"last": "", "last_action": "", "last_at": 0.0, "error": "",
+                  "ran": {}, "last_result": "", "running": ""}
+
+# _schedule_watch 内（每 20 秒）：
+key = day + " " + kind
+if key in SCHEDULE_STATE.setdefault("ran", {}):
+    continue
+schedule_run(kind, device)     # 成功才在 ran 里记账
+```
+
+`schedule_run()` 末尾：成功写 `ran[key]=now`，失败留空并在 15 分钟窗口内重试。
+`wake` 分支把 `SAVER.start(cfg["file"])` 换成 `start_photo_saver()`。
+
+`Saver._pump` 里的 `if busy and SAVER_TILE > 0 and painted:` 改为
+`if pcm_busy(self.device) and SAVER_TILE > 0 and painted:`（原 `busy` 未定义会抛 NameError）。
+
+`wake_now()` ACK 超时不要直接回滚 `POWER`：
+
+```python
+ok = bool(ev and ev.get("ok"))
+if not ok:
+    real = self.device_awake(timeout=2.0)
+    if real is True:
+        ok = True
+    elif real is None:
+        ok = bool(pushed)   # 帧已推就保持唤醒态，别把画面冻死
+    else:
+        POWER.update(prev_power)
+```
+
+## 18. 音乐上传数字名兜底（host.py）
+
+```python
+def _id3_tags(data):
+    # 极简 ID3v2：读 TIT2 / TPE1 / TALB 文本帧，ver==4 用 syncsafe 帧长
+    ...
+
+def _music_display_name(name, data):
+    base, ext = os.path.splitext(name)
+    if not base.isdigit():
+        return name
+    tags = _id3_tags(data)
+    stem = tags.get("artist", "") + " - " + tags.get("title", "") if tags.get("title") else ""
+    if not stem:
+        stem = "music_" + time.strftime("%Y%m%d_%H%M%S")
+    return stem + (ext or ".mp3")
+```
+
+在 `POST /api/music` 写完转码后调用 `name = _music_display_name(name, data)`。
+手机 App 侧同时改用 `OpenableColumns.DISPLAY_NAME` 取原名。
+
+## 19. 关闭热点不再误报 + 开机网络决策
+
+`netctl.stop()` 的四个步骤中，`nmcli connection down cs80-sta` 返回 `rc=10`
+或中文「不是活动的连接 / 未提供活动连接」时视为**正常**，不要计入失败：
+热点其实已经关掉了。返回 `ok/was_ap/hotspot_stopped/saved_wifi_kept/msg`，配置保留不删。
+
+开机脚本用本仓库的 `cs80-netboot.sh`（systemd oneshot，脚本内自等 wlan0）：
+
+```sh
+cp cs80-netboot.sh /usr/local/bin/cs80-netboot.sh && chmod +x /usr/local/bin/cs80-netboot.sh
+systemctl daemon-reload && systemctl restart cs80-netboot.service
+```
+
+决策顺序：默认路由走非 wlan0 且能 ping 通公网 → 关 WiFi/热点；否则试 `cs80-sta`；
+再不行 `systemctl start cs80-ap.service` 开热点。
+
+## 20. 运行中断网自动开热点（net-watchdog.sh）
+
+用本仓库新版 `net-watchdog.sh` 覆盖 `/usr/local/bin/net-watchdog.sh` 并 `chmod +x`。
+关键逻辑：`AUTO_AP=1`，连续 2 次 ping 网关不通 → 先开热点，成功就跳过 networking 重启 / reboot；
+外网恢复后自动关热点。内存告警（mem_guard）逻辑保持不变。
+
+**必须安装 cron 才会运行**（盒子上原本 root crontab 是空的）：
+
+```sh
+( crontab -l 2>/dev/null | grep -v 'net-watchdog.sh'; \
+  echo '*/2 * * * * /usr/local/bin/net-watchdog.sh >/dev/null 2>&1' ) | crontab -
+systemctl is-active cron    # 应为 active
+```
+
+调试时可设 `AUTO_AP=0` 只记录不切热点，`ENABLE_REBOOT=0` 只记录不重启。
+
 ## 常见问题
 
 **歌词不显示？** 必须在相册轮播播放时才有歌词（歌词画在照片帧上）。只放音乐不开相册没有歌词画布。
