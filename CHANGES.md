@@ -146,6 +146,74 @@ POST /api/lyric {"enabled":false} → 关闭歌词并擦除屏上残留
 - **PCM 块大小（host.py + systemd）**：`CS80_PCM_CHUNK` 环境变量覆盖，默认 5332（1/6 秒），实测设 16384（0.5 秒，固件上限）后换图偶发卡顿明显减少。代价是停止延迟最多增加约 0.5 秒。
 - 这两个都是可回退开关，不改核心逻辑。
 
+## 十六、选照片显示（host.py + web + 手机 App）
+
+新增独立的照片选择配置 `~/.cs80_panel/photosel.json`，**不改动** `config.json` / `screensaver.json` / `photos.txt`：
+
+```json
+{"mode": "all" | "pick", "names": ["p_xxx.jpg", ...]}
+```
+
+- `mode=all`：全部照片循环（原行为）
+- `mode=pick` + 多张：只循环选中的照片
+- `mode=pick` + 1 张：**定屏显示**，不再轮换
+
+新增 `GET/POST /api/photosel`：
+- `POST {"action":"all"|"pick"|"freeze", "names":[...], "apply":true}`
+- `apply=true` 时如果相册正在播，立即按新选择重启轮播
+
+`Saver.start_photos(..., freeze=False)`：`freeze=True` 时 `_slideshow_pump` 只推第一帧。
+所有「开相册」入口（定时唤醒、网页幻灯片、App「相册」按钮）统一走 `start_photo_saver()`，避免有的入口绕过选择逻辑。
+
+Web 侧栏新增「选照片显示」按钮 + 缩略图多选弹窗；手机 App 1.8.1 同步加入。
+
+## 十七、定时关屏失效与唤醒后相框定格
+
+**定时关屏根因**：`_schedule_watch` 用「6 小时内只触发一次」并且**先记 ran 再执行**，
+默认 22:00 触发一次就把用户改的 22:45 顶掉。
+修复：改成「日期 + 动作」记账、**成功才记**；失败在 15 分钟窗口内每轮重试，写 `AUDIT7_SCHED` 日志。
+
+**唤醒后相框定住**（三个原因一起修）：
+1. `schedule_run('wake')` 原本启动 `wallpaper.mp4` 视频，不是照片轮播 → 改走 `start_photo_saver()`
+2. `Saver._pump` 里 `if busy and SAVER_TILE...` 的 `busy` 从未定义 → `NameError` 直接打死视频 pump 线程；改用 `pcm_busy(self.device)`
+3. `wake_now()` ACK 超时就无条件把 `POWER.asleep` 回滚成 True，但帧已推上屏 → host 从此不再推帧。改成查设备真实电源状态 `device_awake()` 再决定，查不到但帧已推就保持唤醒态
+
+## 十八、手机上传音乐变成数字文件名
+
+根因在手机 App：`uri.toString().substringAfterLast('/')` 取到的末段是文件管理器的数字 ID。
+App 改用 `OpenableColumns.DISPLAY_NAME`；服务端再加一层兜底：若名字主干是纯数字，
+用内置 ID3v2 文本帧解析取 TIT2/TPE1（例：`12345.mp3` → `周杰伦 - 晴天.mp3`），
+没有标签则写 `music_时间戳.mp3`。不引入第三方依赖。
+
+## 十九、开机网络决策：有外网全关，没外网才开热点
+
+替换 `cs80-netboot.sh`（独立脚本，见本仓库同名文件）：
+
+1. 默认路由走非 wlan0 且能 ping 通公网 → **WiFi 和热点都关掉**（保留已保存的 WiFi 配置），直接结束
+2. 没外网 → 等 wlan0，试连 `cs80-sta`；拿到 IP 即认为有网，不开热点
+3. 连不上 / 没有保存的 WiFi → 启动 `cs80-ap.service` 自动开热点
+
+配套修 `netctl.stop()`：`nmcli connection down cs80-sta` 在没连着时返回 rc=10 + 中文
+「不是活动的连接」，旧代码当成失败 → 热点其实已停、界面却报错。现在 rc=10 视为正常，
+返回 `ok/was_ap/hotspot_stopped/saved_wifi_kept/msg`，并提示可继续扫描连接 WiFi。
+
+## 二十、运行中断网自动开热点（net-watchdog.sh）
+
+更新本仓库的 `net-watchdog.sh`（`AUTO_AP=1` 默认开）：
+
+- 网关通则退出；连续 2 次不通（约 4 分钟）→ 先开热点兜底：断 STA、`nmcli dev set wlan0 managed no`、`systemctl start cs80-ap.service`
+- 热点起成功就**跳过 networking 重启和 reboot**，手机可直连 10.42.0.1 控制盒子
+- 热点已开且外网没恢复 → 静默退出，不反复切芯片
+- 外网恢复 → 自动关热点、wlan0 交回 NetworkManager
+- 热点起不来才走原来的 networking 重启 / reboot；内存告警逻辑不变
+
+**重要**：盒子原本 root crontab 是空的，看门狗从未自动运行。需安装定时任务：
+
+```sh
+( crontab -l 2>/dev/null | grep -v 'net-watchdog.sh'; \
+  echo '*/2 * * * * /usr/local/bin/net-watchdog.sh >/dev/null 2>&1' ) | crontab -
+```
+
 ## 附：验证状态
 - 歌词：65/65 首有歌词、0 错配、逐句滚动、不卡声音、无残影 ✅
 - 开关：API + UI 双通道，状态持久化 ✅
@@ -162,3 +230,11 @@ POST /api/lyric {"enabled":false} → 关闭歌词并擦除屏上残留
 - 歌词严格匹配：现场版串档被拒，心太软切到 QQ 原版 60 句 ✅
 - 歌词 saver 门控：相册停后不再推歌词，主页无残留 ✅
 - 音画：PCM 块 16384 后换图卡顿明显减少 ✅
+- 选照片：单张定屏 16 秒帧数保持 1；选 3 张 28 秒推 3 帧 ✅
+- 定时关屏：失败记账与按天去重离线模拟通过；盒子读回配置 22:45/06:30 ✅
+- 唤醒相框：`busy` NameError 消除；ACK 超时不再误回滚 ✅
+- 音乐命名：数字名 + ID3 → `周杰伦 - 晴天.mp3`；普通名保持原样 ✅
+- 开机网络：4 分支模拟通过；实机「eth0 有外网 → 关闭 WiFi 和热点」✅
+- 关闭热点：rc=10 不再误报；关闭后可正常扫描 WiFi ✅
+- 运行中断网：4 分支模拟（断网开热点 / 已开静默 / 恢复关热点）通过 ✅
+- 隐私审核：源码与 APK 零命中设备专属 IP / 热点名 / 密码 ✅
